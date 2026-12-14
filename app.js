@@ -43,6 +43,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     
     showView('topView');
+    updatePrintUI();
     renderMaterialList();
     renderProductList();
     renderExpenseList();
@@ -87,6 +88,7 @@ function showView(viewId) {
                 break;
             case 'inventoryReportView':
                 pageTitle.innerText = '在庫レポート';
+                updatePrintUI();
                 renderInventoryReport();
                 break;
         }
@@ -101,7 +103,10 @@ function showView(viewId) {
             }
             updateSoldView();
         }
-        if (viewId === 'inventoryReportView') renderInventoryReport();
+        if (viewId === 'inventoryReportView') {
+            updatePrintUI();
+            renderInventoryReport();
+        }
     }
 
     // ナビゲーションの活性化
@@ -883,6 +888,482 @@ function renderProductInventoryReport() {
     `;
 
     container.innerHTML = html;
+}
+
+// --- PWA印刷 / PDF出力機能 ---
+
+// ホーム画面から起動したPWA（スタンドアロンモード）か判定する
+function isStandaloneMode() {
+    return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+// 起動モードに応じて印刷ボタン表示を切り替える
+function updatePrintUI() {
+    const pdfBtn = document.getElementById('pdfExportBtn');
+    const printLabel = document.getElementById('printReportBtnLabel');
+    const hint = document.getElementById('pwaPrintHint');
+    if (!pdfBtn || !printLabel || !hint) return;
+
+    const standalone = isStandaloneMode();
+    if (standalone) {
+        // PWAモードでは1ボタンに統一して共有シートから印刷・保存へ誘導する
+        pdfBtn.classList.add('hidden');
+        printLabel.innerText = '印刷 / PDF共有';
+        hint.classList.remove('hidden');
+    } else {
+        pdfBtn.classList.remove('hidden');
+        printLabel.innerText = '印刷する';
+        hint.classList.add('hidden');
+    }
+}
+
+// 印刷ボタン押下時の振り分け
+function printInventoryReport() {
+    if (isStandaloneMode()) {
+        exportInventoryReportPDF();
+    } else {
+        window.print();
+    }
+}
+
+// 現在表示中の在庫レポートデータを構造化して取得する
+function getCurrentInventoryReportData() {
+    if (currentReportTab === 'material') {
+        const stockMaterials = materials.filter(m => getMaterialStock(m) > 0);
+        if (stockMaterials.length === 0) return null;
+
+        let totalInventoryValue = 0;
+        const rows = stockMaterials.map(m => {
+            const stock = getMaterialStock(m);
+            const value = m.unitPrice * stock;
+            totalInventoryValue += value;
+            return [
+                m.name,
+                `¥${m.unitPrice.toFixed(2)}`,
+                `${stock.toFixed(2)}${m.unit}`,
+                `¥${Math.round(value).toLocaleString()}`
+            ];
+        });
+
+        return {
+            title: '資材在庫レポート',
+            filePrefix: 'handmade_log_material',
+            columns: [
+                { label: '資材名', ratio: 0.44, align: 'left' },
+                { label: '単価', ratio: 0.18, align: 'right' },
+                { label: '残量', ratio: 0.18, align: 'right' },
+                { label: '金額', ratio: 0.20, align: 'right' }
+            ],
+            rows,
+            totalRow: ['合計金額', '', '', `¥${Math.round(totalInventoryValue).toLocaleString()}`]
+        };
+    }
+
+    const workingProducts = products.filter(p => p.status === 'working');
+    if (workingProducts.length === 0) return null;
+
+    let totalSalesValue = 0;
+    let totalCostValue = 0;
+    const rows = workingProducts.map(p => {
+        totalSalesValue += p.salesPrice;
+        totalCostValue += p.cost;
+        return [
+            p.name,
+            `¥${p.salesPrice.toLocaleString()}`,
+            `¥${p.cost.toLocaleString()}`
+        ];
+    });
+
+    return {
+        title: '作品在庫レポート',
+        filePrefix: 'handmade_log_product',
+        columns: [
+            { label: '作品名', ratio: 0.56, align: 'left' },
+            { label: '販売予定', ratio: 0.22, align: 'right' },
+            { label: '材料費', ratio: 0.22, align: 'right' }
+        ],
+        rows,
+        totalRow: ['合計', `¥${totalSalesValue.toLocaleString()}`, `¥${totalCostValue.toLocaleString()}`]
+    };
+}
+
+// Canvasの幅に合わせてテキストを複数行に折り返す
+function wrapCanvasText(ctx, text, maxWidth) {
+    const str = String(text == null ? '' : text);
+    if (!str) return [''];
+
+    const lines = [];
+    const paragraphs = str.split(/\r?\n/);
+
+    paragraphs.forEach(paragraph => {
+        if (!paragraph) {
+            lines.push('');
+            return;
+        }
+        let current = '';
+        for (const ch of paragraph) {
+            const next = current + ch;
+            if (current && ctx.measureText(next).width > maxWidth) {
+                lines.push(current);
+                current = ch;
+            } else {
+                current = next;
+            }
+        }
+        if (current) {
+            lines.push(current);
+        }
+    });
+
+    return lines.length > 0 ? lines : [''];
+}
+
+// レポートをA4縦サイズのCanvasへ複数ページ描画し、JPEGバイト列配列を同期で返す
+function renderReportPagesToJpegs(reportData) {
+    const pageWidth = 1654;
+    const pageHeight = 2339;
+    const marginX = 110;
+    const marginTop = 110;
+    const marginBottom = 120;
+    const footerHeight = 60;
+    const tableWidth = pageWidth - marginX * 2;
+    const headerBlockHeight = 115;
+    const tableHeaderHeight = 64;
+    const fontFamily = '-apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "Meiryo", sans-serif';
+    const bodyFontSize = 26;
+    const lineHeight = 36;
+    const cellPadY = 16;
+    const cellPadX = 16;
+    const minRowHeight = 62;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = pageWidth;
+    canvas.height = pageHeight;
+    const ctx = canvas.getContext('2d');
+
+    const colWidths = reportData.columns.map(col => Math.floor(tableWidth * col.ratio));
+    // 端数を最終列に吸収させて合計幅を一致させる
+    const sumWidth = colWidths.reduce((acc, w) => acc + w, 0);
+    colWidths[colWidths.length - 1] += tableWidth - sumWidth;
+
+    const allRowItems = reportData.rows.map((cells, idx) => ({
+        cells,
+        isTotal: false,
+        stripe: idx % 2 === 1
+    }));
+    if (reportData.totalRow) {
+        allRowItems.push({
+            cells: reportData.totalRow,
+            isTotal: true,
+            stripe: false
+        });
+    }
+
+    // 事前ページ分割のため、各行の折り返し結果と行高を計算する
+    const preparedRows = allRowItems.map(item => {
+        ctx.font = `${item.isTotal ? 'bold ' : ''}${bodyFontSize}px ${fontFamily}`;
+        let maxLines = 1;
+        const wrappedCells = item.cells.map((cellText, colIdx) => {
+            const maxTextWidth = Math.max(20, colWidths[colIdx] - cellPadX * 2);
+            const lines = wrapCanvasText(ctx, cellText, maxTextWidth);
+            if (lines.length > maxLines) {
+                maxLines = lines.length;
+            }
+            return lines;
+        });
+        const height = Math.max(minRowHeight, maxLines * lineHeight + cellPadY * 2);
+        return {
+            ...item,
+            wrappedCells,
+            height
+        };
+    });
+
+    const contentBottomLimit = pageHeight - marginBottom - footerHeight;
+    const tableStartY = marginTop + headerBlockHeight;
+    const maxBodyHeightPerPage = contentBottomLimit - (tableStartY + tableHeaderHeight);
+
+    const pagesRows = [];
+    let currentPageRows = [];
+    let currentBodyHeight = 0;
+
+    preparedRows.forEach(row => {
+        if (currentPageRows.length > 0 && currentBodyHeight + row.height > maxBodyHeightPerPage) {
+            pagesRows.push(currentPageRows);
+            currentPageRows = [];
+            currentBodyHeight = 0;
+        }
+        currentPageRows.push(row);
+        currentBodyHeight += row.height;
+    });
+    if (currentPageRows.length > 0) {
+        pagesRows.push(currentPageRows);
+    }
+
+    const now = new Date();
+    const dateLabel = `出力日: ${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, '0')}/${String(now.getDate()).padStart(2, '0')}`;
+    const totalPages = pagesRows.length;
+    const jpegPages = [];
+
+    pagesRows.forEach((pageRows, pageIndex) => {
+        // JPEG変換時に透過が黒くならないよう白背景で塗りつぶす
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, pageWidth, pageHeight);
+
+        // タイトル領域
+        ctx.fillStyle = '#4a4453';
+        ctx.font = `bold 40px ${fontFamily}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(`ハンドメイド・ログ　${reportData.title}`, marginX, marginTop + 48);
+
+        ctx.fillStyle = '#666666';
+        ctx.font = `24px ${fontFamily}`;
+        ctx.textAlign = 'right';
+        ctx.fillText(dateLabel, pageWidth - marginX, marginTop + 48);
+
+        ctx.strokeStyle = '#9b89b3';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(marginX, marginTop + 78);
+        ctx.lineTo(pageWidth - marginX, marginTop + 78);
+        ctx.stroke();
+
+        // テーブルヘッダー行
+        let y = tableStartY;
+        ctx.fillStyle = '#f4f4f9';
+        ctx.fillRect(marginX, y, tableWidth, tableHeaderHeight);
+
+        ctx.strokeStyle = '#d5cfe0';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(marginX, y, tableWidth, tableHeaderHeight);
+
+        let x = marginX;
+        ctx.font = `bold 26px ${fontFamily}`;
+        ctx.textBaseline = 'middle';
+        reportData.columns.forEach((col, colIdx) => {
+            const w = colWidths[colIdx];
+            if (colIdx > 0) {
+                ctx.beginPath();
+                ctx.moveTo(x, y);
+                ctx.lineTo(x, y + tableHeaderHeight);
+                ctx.stroke();
+            }
+            ctx.fillStyle = '#6f5d8a';
+            ctx.textAlign = col.align;
+            const textX = col.align === 'right' ? x + w - cellPadX : x + cellPadX;
+            ctx.fillText(col.label, textX, y + tableHeaderHeight / 2);
+            x += w;
+        });
+
+        y += tableHeaderHeight;
+
+        // データ行および合計行の描画
+        pageRows.forEach(row => {
+            if (row.isTotal) {
+                ctx.fillStyle = '#ede9f5';
+            } else {
+                ctx.fillStyle = row.stripe ? '#faf9fc' : '#ffffff';
+            }
+            ctx.fillRect(marginX, y, tableWidth, row.height);
+
+            ctx.strokeStyle = '#d5cfe0';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(marginX, y, tableWidth, row.height);
+
+            if (row.isTotal) {
+                // 合計行の上罫線を強調する
+                ctx.strokeStyle = '#9b89b3';
+                ctx.lineWidth = 3;
+                ctx.beginPath();
+                ctx.moveTo(marginX, y);
+                ctx.lineTo(marginX + tableWidth, y);
+                ctx.stroke();
+                ctx.strokeStyle = '#d5cfe0';
+                ctx.lineWidth = 2;
+            }
+
+            let cellX = marginX;
+            ctx.font = `${row.isTotal ? 'bold ' : ''}${bodyFontSize}px ${fontFamily}`;
+            ctx.textBaseline = 'top';
+
+            reportData.columns.forEach((col, colIdx) => {
+                const w = colWidths[colIdx];
+                if (colIdx > 0) {
+                    ctx.beginPath();
+                    ctx.moveTo(cellX, y);
+                    ctx.lineTo(cellX, y + row.height);
+                    ctx.stroke();
+                }
+
+                const lines = row.wrappedCells[colIdx];
+                const totalTextHeight = lines.length * lineHeight;
+                const startTextY = y + Math.max(cellPadY, (row.height - totalTextHeight) / 2) + 4;
+                const textX = col.align === 'right' ? cellX + w - cellPadX : cellX + cellPadX;
+
+                ctx.fillStyle = '#222222';
+                ctx.textAlign = col.align;
+                lines.forEach((line, lineIdx) => {
+                    ctx.fillText(line, textX, startTextY + lineIdx * lineHeight);
+                });
+
+                cellX += w;
+            });
+
+            y += row.height;
+        });
+
+        // フッター（ページ番号）
+        ctx.fillStyle = '#888888';
+        ctx.font = `22px ${fontFamily}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${pageIndex + 1} / ${totalPages}`, pageWidth / 2, pageHeight - marginBottom + 20);
+
+        // 同期的にJPEGバイナリへ変換する（iOSのnavigator.share用ジェスチャー維持のため）
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        const base64 = dataUrl.split(',')[1];
+        const binaryStr = atob(base64);
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) {
+            bytes[i] = binaryStr.charCodeAt(i);
+        }
+
+        jpegPages.push({
+            bytes,
+            width: pageWidth,
+            height: pageHeight
+        });
+    });
+
+    return jpegPages;
+}
+
+// JPEGページ配列からPDF 1.4バイナリ（Uint8Array）を同期生成する
+function buildPdfFromJpegPages(pages) {
+    const encoder = new TextEncoder();
+    const chunks = [];
+    let currentOffset = 0;
+
+    const pushBytes = (bytes) => {
+        chunks.push(bytes);
+        currentOffset += bytes.length;
+    };
+    const pushText = (text) => {
+        pushBytes(encoder.encode(text));
+    };
+
+    // PDFヘッダとバイナリマーカー
+    pushText('%PDF-1.4\n');
+    pushBytes(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+
+    const totalObjs = 2 + pages.length * 3;
+    const offsets = new Array(totalObjs + 1).fill(0);
+    const pageObjIds = pages.map((_, i) => 5 + i * 3);
+
+    // 1: Catalog
+    offsets[1] = currentOffset;
+    pushText('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+    // 2: Pages
+    offsets[2] = currentOffset;
+    pushText(`2 0 obj\n<< /Type /Pages /Kids [ ${pageObjIds.map(id => `${id} 0 R`).join(' ')} ] /Count ${pages.length} >>\nendobj\n`);
+
+    const pageWidthPt = '595.28';
+    const pageHeightPt = '841.89';
+
+    pages.forEach((p, i) => {
+        const imgObjId = 3 + i * 3;
+        const contentObjId = 4 + i * 3;
+        const pageObjId = 5 + i * 3;
+
+        // 画像XObject
+        offsets[imgObjId] = currentOffset;
+        pushText(`${imgObjId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.bytes.length} >>\nstream\n`);
+        pushBytes(p.bytes);
+        pushText('\nendstream\nendobj\n');
+
+        // ページ描画命令ストリーム
+        const contentStream = `q\n${pageWidthPt} 0 0 ${pageHeightPt} 0 0 cm\n/Im0 Do\nQ\n`;
+        const contentBytes = encoder.encode(contentStream);
+        offsets[contentObjId] = currentOffset;
+        pushText(`${contentObjId} 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`);
+        pushBytes(contentBytes);
+        pushText('endstream\nendobj\n');
+
+        // Pageオブジェクト
+        offsets[pageObjId] = currentOffset;
+        pushText(`${pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidthPt} ${pageHeightPt}] /Resources << /XObject << /Im0 ${imgObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>\nendobj\n`);
+    });
+
+    // xrefテーブル
+    const xrefOffset = currentOffset;
+    pushText(`xref\n0 ${totalObjs + 1}\n`);
+    pushText('0000000000 65535 f \n');
+    for (let id = 1; id <= totalObjs; id++) {
+        pushText(`${String(offsets[id]).padStart(10, '0')} 00000 n \n`);
+    }
+
+    // trailer
+    pushText(`trailer\n<< /Size ${totalObjs + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+
+    const pdfBytes = new Uint8Array(currentOffset);
+    let pos = 0;
+    chunks.forEach(chunk => {
+        pdfBytes.set(chunk, pos);
+        pos += chunk.length;
+    });
+    return pdfBytes;
+}
+
+// PDFをダウンロード保存するフォールバック処理
+function downloadPdfBlob(pdfBlob, filename) {
+    const url = URL.createObjectURL(pdfBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// 在庫レポートをPDF化して共有（PWA）または保存（通常ブラウザ）する
+async function exportInventoryReportPDF() {
+    const reportData = getCurrentInventoryReportData();
+    if (!reportData) {
+        alert('出力できる在庫データがありません。');
+        return;
+    }
+
+    // iOSのユーザージェスチャー制限を守るため、navigator.share()呼び出し前までは完全同期で実行する
+    const now = new Date();
+    const dateStr = now.getFullYear() +
+                    String(now.getMonth() + 1).padStart(2, '0') +
+                    String(now.getDate()).padStart(2, '0');
+    const filename = `${reportData.filePrefix}_${dateStr}.pdf`;
+
+    const pages = renderReportPagesToJpegs(reportData);
+    const pdfBytes = buildPdfFromJpegPages(pages);
+    const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+    const file = new File([pdfBlob], filename, { type: 'application/pdf' });
+
+    if (isStandaloneMode() && navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+            await navigator.share({
+                files: [file],
+                title: reportData.title
+            });
+            return;
+        } catch (error) {
+            if (error && error.name === 'AbortError') {
+                return;
+            }
+            console.warn('共有シートでの出力に失敗したためダウンロードにフォールバックします:', error);
+        }
+    }
+
+    downloadPdfBlob(pdfBlob, filename);
 }
 
 

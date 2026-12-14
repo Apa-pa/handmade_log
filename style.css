@@ -473,7 +473,8 @@ img.nav-icon {
 .print-btn-area {
     display: flex;
     justify-content: flex-end;
-    margin-bottom: 15px;
+    gap: 10px;
+    margin-bottom: 10px;
 }
 
 .print-btn-area button {
@@ -485,12 +486,19 @@ img.nav-icon {
     gap: 8px;
 }
 
+.print-hint {
+    margin: 0 0 12px;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    text-align: right;
+}
+
 /* 印刷用スタイル */
 @media print {
     body {
         background: white;
     }
-    header, nav, .print-btn-area, .report-tabs, .secondary, button {
+    header, nav, .print-btn-area, .print-hint, .report-tabs, .secondary, button {
         display: none !important;
     }
     .container {
@@ -506,9 +514,11 @@ img.nav-icon {
     .report-container {
         box-shadow: none;
         margin-top: 0;
+        overflow: visible;
     }
     .report-table {
         font-size: 10pt;
+        min-width: 0;
     }
     h1, .section-title {
         color: black;

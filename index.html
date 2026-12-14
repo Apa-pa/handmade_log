@@ -247,10 +247,14 @@
         <!-- 在庫レポートビュー -->
         <div id="inventoryReportView" class="view hidden">
             <div class="print-btn-area">
-                <button onclick="window.print()">
-                    <span>🖨️</span> 印刷する
+                <button type="button" id="pdfExportBtn" class="secondary" onclick="exportInventoryReportPDF()">
+                    <span>📄</span> PDF保存
+                </button>
+                <button type="button" id="printReportBtn" onclick="printInventoryReport()">
+                    <span>🖨️</span> <span id="printReportBtnLabel">印刷する</span>
                 </button>
             </div>
+            <p id="pwaPrintHint" class="print-hint hidden">※共有メニューから「プリント」や「ファイルに保存」を選べます</p>
             <div class="card">
                 <div class="report-tabs">
                     <div id="tabMaterial" class="report-tab active" onclick="switchReportTab('material')">資材在庫</div>
